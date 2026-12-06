@@ -197,6 +197,14 @@ Umbr moves transcripts between profiles that you own. It does not bypass usage
 limits. Use it only with accounts that are yours, within the terms of the
 services behind them.
 
+## Related projects
+
+Other projects by the same author:
+
+- [Totality](https://github.com/tung1883/totality): A fast file manager for Windows: PC drives, Mac disks, clouds, free encrypted storage.
+- [Plain](https://github.com/tung1883/plain): A minimal Android phone that still gets work done.
+- [Lüdd](https://github.com/tung1883/luedd): A download manager with a desktop app, CLI and browser extension.
+
 ## License
 
 [MIT](LICENSE)
