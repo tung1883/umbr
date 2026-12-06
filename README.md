@@ -42,7 +42,9 @@ The name is the umbra, the darkest part of the moon's shadow.
 
 ## Download
 
-There is no packaged release yet. Build it with Rust:
+Windows: download the installer from the [latest release](https://github.com/tung1883/umbr/releases/latest). It is a beta and not signed, so Windows shows a warning; the release notes explain how to continue.
+
+Or build it with Rust:
 
 ```powershell
 git clone https://github.com/tung1883/umbr
