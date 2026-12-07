@@ -597,8 +597,9 @@ fn key_bytes(code: KeyCode, ctrl: bool, alt: bool, shift: bool) -> Option<Vec<u8
     }
 }
 
-/// How long to wait for a second key before treating one as typed on its own
-/// (the delay this adds to typing).
+/// How long to wait for text after a lone line break before treating it as a
+/// typed Enter. No other lone key waits: it counts as typed unless more is
+/// already queued, so typing is not delayed.
 const FIRST_GAP: Duration = Duration::from_millis(5);
 /// Once keys are arriving together, how long a pause ends the piece. Longer, so
 /// a large paste delivered in parts stays whole.
@@ -635,7 +636,15 @@ fn read_burst(first: Event) -> Result<(Vec<Event>, Option<String>)> {
     if text.is_empty() {
         return Ok((events, None));
     }
-    while event::poll(if text.chars().count() < 2 { FIRST_GAP } else { PASTE_GAP })? {
+    loop {
+        let gap = match text.chars().count() {
+            1 if text == "\r" => FIRST_GAP,
+            1 => Duration::ZERO,
+            _ => PASTE_GAP,
+        };
+        if !event::poll(gap)? {
+            break;
+        }
         let next = event::read()?;
         if matches!(&next, Event::Key(k) if k.kind == KeyEventKind::Release) {
             continue;
@@ -3029,6 +3038,33 @@ fn fkey_action(code: KeyCode, shift: bool) -> Option<Act> {
     }
 }
 
+/// The longest the run loop waits for input before looking at the panes again.
+const TICK: Duration = Duration::from_millis(30);
+/// How long after input the wait also ends as soon as a pane draws something,
+/// so the echo of a key is shown at once.
+const ECHO_WINDOW: Duration = Duration::from_millis(250);
+/// How often the panes are looked at during that time.
+const ECHO_STEP: Duration = Duration::from_millis(1);
+
+/// Waits up to `TICK` for input; true when there is some. Just after input it
+/// returns early, with false, once a pane has new output.
+fn wait_for_input(panes: &[Pane], input_at: std::time::Instant) -> std::io::Result<bool> {
+    if input_at.elapsed() >= ECHO_WINDOW {
+        return event::poll(TICK);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if event::poll(Duration::ZERO)? {
+            return Ok(true);
+        }
+        if start.elapsed() >= TICK || panes.iter().any(|p| p.dirty.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
+        // Not a short `poll`: Windows rounds its timeout up to about 16 ms.
+        std::thread::sleep(ECHO_STEP);
+    }
+}
+
 /// Mutable state of the run loop that commands touch.
 struct Ctl {
     /// What the user has typed into the focused pane since the last line
@@ -3063,6 +3099,8 @@ struct Ctl {
     /// When the panes' usage limits were last checked.
     limits_checked: Option<std::time::Instant>,
     last_autoscroll: std::time::Instant,
+    /// When input last arrived (see `wait_for_input`).
+    input_at: std::time::Instant,
 }
 
 impl Ctl {
@@ -3242,6 +3280,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
         pending: VecDeque::new(),
         limits_checked: None,
         last_autoscroll: std::time::Instant::now(),
+        input_at: std::time::Instant::now(),
     };
     if let Some(t) = toast {
         ctl.say(t);
@@ -3355,7 +3394,8 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
             }
         }
 
-        if !ctl.pending.is_empty() || event::poll(Duration::from_millis(30))? {
+        if !ctl.pending.is_empty() || wait_for_input(panes, ctl.input_at)? {
+            ctl.input_at = std::time::Instant::now();
             // Pasted text arrives as a run of keys (Windows sends no paste
             // event), so look for one before treating a key as typed.
             let next = match ctl.pending.pop_front() {
