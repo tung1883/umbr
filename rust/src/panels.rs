@@ -96,7 +96,8 @@ pub const IDLE_NUDGE: Duration = Duration::from_secs(3);
 
 /// Writes `bytes` to the pane's PTY as one write, preceded by a Ctrl+L when
 /// it is a Claude pane that has been idle past `IDLE_NUDGE` (see above).
-fn send_to_pane(pane: &Pane, bytes: &[u8]) {
+/// Returns true when a redraw was asked for ahead of the bytes (`IDLE_NUDGE`).
+fn send_to_pane(pane: &Pane, bytes: &[u8]) -> bool {
     // Typing returns a scrolled-back pane to the live screen.
     if let Ok(mut p) = pane.parser.lock() {
         if p.screen().scrollback() > 0 {
@@ -115,7 +116,8 @@ fn send_to_pane(pane: &Pane, bytes: &[u8]) {
         Err(_) => false,
     };
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 1);
-    if pane.claude_quirks() && idle && bytes != [0x0c] {
+    let nudged = pane.claude_quirks() && idle && bytes != [0x0c];
+    if nudged {
         out.push(0x0c);
     }
     out.extend_from_slice(bytes);
@@ -123,6 +125,8 @@ fn send_to_pane(pane: &Pane, bytes: &[u8]) {
         let _ = w.write_all(&out);
         let _ = w.flush();
     }
+    crate::timing::slow("key send", now.elapsed(), 50, &pane.meta.profile);
+    nudged
 }
 
 impl Pane {
@@ -430,6 +434,7 @@ fn spawn_pane_cmd(
     let reported = Arc::new(Mutex::new(osc7501::Reports::default()));
     let reported_bg = reported.clone();
     let writer_bg = writer.clone();
+    let mut unseen = Some((std::time::Instant::now(), profile.to_string()));
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut carry = Vec::with_capacity(CARRY);
@@ -439,6 +444,12 @@ fn spawn_pane_cmd(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     process_output(&mut carry, &mut osc, &buf[..n], &parser_bg, &writer_bg, &reported_bg);
+                    if let Some((at, account)) = &unseen {
+                        if parser_bg.lock().is_ok_and(|p| !p.screen().contents().trim().is_empty()) {
+                            crate::timing::log("pane drawn", at.elapsed(), account);
+                            unseen = None;
+                        }
+                    }
                     gen_bg.fetch_add(1, Ordering::Relaxed);
                     dirty_bg.store(true, Ordering::Relaxed);
                 }
@@ -900,10 +911,16 @@ fn pick_pane_target(
     heading: &str,
     mut queue: Option<&mut Vec<Target>>,
 ) -> Result<Option<PaneAdd>> {
+    let opened = std::time::Instant::now();
+    let mut drawn_once = false;
     let mut cursor = Cursor::default();
     // Fetched once per account, when it is first highlighted — grouped_sessions
-    // scans every session file's cwd, not worth paying for the others.
+    // lists every session file, not worth paying for the others. It can take
+    // seconds, so it runs beside the picker, which fills in when it arrives.
     let mut projects: std::collections::HashMap<usize, Vec<session::SessionGroup>> = std::collections::HashMap::new();
+    let mut loading: HashSet<usize> = HashSet::new();
+    let (send, arrived) = std::sync::mpsc::channel::<(usize, Vec<session::SessionGroup>)>();
+    let mut incoming: Option<(usize, Vec<session::SessionGroup>)> = None;
     // Session column titles, read only for rows that have been on screen.
     let mut titles: std::collections::HashMap<std::path::PathBuf, String> = std::collections::HashMap::new();
     // Queue focus (Tab) and its highlighted pane.
@@ -915,13 +932,36 @@ fn pick_pane_target(
     let mut note: Option<String> = None;
     // Computed once, not per frame: `account_stat` walks a whole directory.
     let stats: Vec<layout::Stat> = profiles.iter().map(|p| layout::account_stat(&p.name)).collect();
+    crate::timing::slow("picker counts", opened.elapsed(), 100, "");
     let longest = profiles.iter().map(|p| p.name.chars().count()).max().unwrap_or(0);
 
     ui::hide_cursor();
     let result = loop {
         cursor.account = cursor.account.min(profiles.len().saturating_sub(1));
         let account = cursor.account;
-        let groups = projects.entry(account).or_insert_with(|| session::grouped_sessions(&profiles[account].name));
+        let frame_at = std::time::Instant::now();
+        if let Some((of, found)) = incoming.take() {
+            loading.remove(&of);
+            // "Choose path" and "New worktree" move down as folders appear
+            // above them; a cursor on one stays on it.
+            if of == account && cursor.folder > 0 {
+                let before = pane_picker::folder_rows(cwd, &[]).len();
+                cursor.folder += pane_picker::folder_rows(cwd, &found).len() - before;
+            }
+            projects.insert(of, found);
+        }
+        if !projects.contains_key(&account) && loading.insert(account) {
+            let (send, name) = (send.clone(), profiles[account].name.clone());
+            std::thread::spawn(move || {
+                let at = std::time::Instant::now();
+                let found = session::grouped_sessions(&name);
+                let count: usize = found.iter().map(|g| g.sessions.len()).sum();
+                crate::timing::slow("picker list", at.elapsed(), 100, &format!("{name}, {count} sessions"));
+                // The picker may be gone by now.
+                let _ = send.send((account, found));
+            });
+        }
+        let groups: &[session::SessionGroup] = projects.get(&account).map_or(&[], Vec::as_slice);
         let rows = pane_picker::folder_rows(cwd, groups);
         cursor.folder = cursor.folder.min(rows.len() - 1);
         let session_rows = pane_picker::session_count(&rows[cursor.folder], groups);
@@ -954,6 +994,7 @@ fn pick_pane_target(
         }
         header.push(match note.take() {
             Some(n) => ui::color::red(&format!("   {n}")),
+            None if loading.contains(&account) => ui::color::dim("   loading sessions…"),
             None => String::new(),
         });
         if queued > 0 {
@@ -1041,8 +1082,22 @@ fn pick_pane_target(
         }
         lines.push(hint_line);
         ui::repaint(&lines);
+        if drawn_once {
+            crate::timing::slow("picker frame", frame_at.elapsed(), 150, &profiles[account].name);
+        } else {
+            drawn_once = true;
+            crate::timing::log("picker shown", opened.elapsed(), &profiles[account].name);
+        }
 
-        let key = crate::input::gate_vim(read_key()?, &[]);
+        let waiting = !loading.is_empty();
+        let key = crate::input::read_key_until(|| {
+            if waiting && incoming.is_none() {
+                incoming = arrived.try_recv().ok();
+            }
+            incoming.is_some()
+        })?;
+        let Some(key) = key else { continue };
+        let key = crate::input::gate_vim(key, &[]);
         if key.ctrl && key.code == KeyCode::Char('c') {
             ui::show_cursor();
             std::process::exit(130);
@@ -1731,7 +1786,10 @@ fn add_pane(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile], cwd:
     ui::hide_cursor(); // the picker shows it again
     let mut toast = None;
     if let Some(PaneAdd::Pick(target)) = choice {
-        match open_in(panes, focus, &target, cols, rows) {
+        let at = std::time::Instant::now();
+        let opened = open_in(panes, focus, &target, cols, rows);
+        crate::timing::log("pane spawn", at.elapsed(), &target.profile);
+        match opened {
             Ok(message) => toast = message,
             // A failed worktree (git refused) must not take the panel down.
             Err(e) if target.worktree.is_some() => toast = Some(format!("worktree failed: {e}")),
@@ -2462,7 +2520,7 @@ impl RowCache {
     }
 }
 
-fn compose_frame(panes: &[Pane], focus: usize, cols: u16, rows: u16, side: &mut SideState, toast: Option<&str>, leader: bool, sel: Option<Sel>) -> (Vec<String>, String) {
+fn compose_frame(panes: &[Pane], focus: usize, cols: u16, rows: u16, side: &mut SideState, toast: Option<&str>, leader: bool, sel: Option<Sel>, question: Option<&str>) -> (Vec<String>, String) {
     let drawn = sidebar::drawn(panes);
     let full = sidebar::full_index(panes).is_some();
     let lay = make_layout(cols, rows, drawn.len().max(1));
@@ -2575,7 +2633,9 @@ fn compose_frame(panes: &[Pane], focus: usize, cols: u16, rows: u16, side: &mut 
         head.push_str(&ui::color::orange(t));
     }
 
-    let hints = if leader {
+    let hints = if let Some(q) = question {
+        format!("{}  {}", ui::color::orange_bold(q), key_hints(&[("y/Enter", "close"), ("n/Esc", "keep")]))
+    } else if leader {
         format!(
             "{} {}",
             ui::color::orange_bold("Ctrl+\\ ›"),
@@ -3101,12 +3161,69 @@ struct Ctl {
     last_autoscroll: std::time::Instant,
     /// When input last arrived (see `wait_for_input`).
     input_at: std::time::Instant,
+    /// The pane (by id) waiting for a yes before it is closed.
+    closing: Option<u64>,
+    /// The key whose answer from the pane is being timed.
+    echo: Option<Echo>,
 }
+
+/// A key sent to a pane and not yet answered by it.
+struct Echo {
+    at: std::time::Instant,
+    pane: u64,
+    /// The pane's output generation when the key was sent.
+    gen: u64,
+    nudged: bool,
+    idle: Duration,
+}
+
+/// An answer this slow is logged.
+const SLOW_ECHO_MS: u64 = 200;
+/// A key still unanswered after this long had no echo to time.
+const NO_ECHO: Duration = Duration::from_secs(10);
 
 impl Ctl {
     fn say(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), std::time::Instant::now()));
     }
+
+    /// Holds the close of pane `idx` until it is confirmed. False for a
+    /// worktree pane, which has a question of its own.
+    fn ask_close(&mut self, panes: &[Pane], idx: usize) -> bool {
+        if panes[idx].meta.worktree.is_some() {
+            return false;
+        }
+        self.closing = Some(panes[idx].meta.id);
+        self.force = true;
+        true
+    }
+}
+
+/// Whether a key answers the close question with yes; any other keeps the pane.
+fn confirms_close(code: KeyCode, ctrl: bool, alt: bool) -> bool {
+    !ctrl && !alt && matches!(code, KeyCode::Enter | KeyCode::Char('y' | 'Y'))
+}
+
+/// The footer line while a close waits for its answer.
+fn close_question(panes: &[Pane], idx: usize) -> String {
+    let number = sidebar::numbered(panes).iter().position(|&i| i == idx).map_or(String::new(), |n| format!(" {}", n + 1));
+    format!("Close pane{number} ({})?", panes[idx].meta.profile)
+}
+
+/// Closes pane `idx` from the grid. Returns true when it was the last one.
+fn close_in_grid(ctl: &mut Ctl, panes: &mut Vec<Pane>, focus: &mut usize, idx: usize) -> Result<bool> {
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    match close_pane(panes, focus, idx)? {
+        Closed::Cancelled => {}
+        Closed::Done { quit: true, .. } => return Ok(true),
+        Closed::Done { toast, .. } => {
+            if let Some(t) = toast {
+                ctl.say(t);
+            }
+            settle(panes, focus, cols, rows);
+        }
+    }
+    Ok(false)
 }
 
 /// Runs one command. Returns true when the last pane was closed (the caller
@@ -3177,15 +3294,8 @@ fn act(a: Act, ctl: &mut Ctl, panes: &mut Vec<Pane>, focus: &mut usize, profiles
         }
         Act::Close => {
             let f = *focus;
-            match close_pane(panes, focus, f)? {
-                Closed::Cancelled => {}
-                Closed::Done { quit: true, .. } => return Ok(true),
-                Closed::Done { toast, .. } => {
-                    if let Some(t) = toast {
-                        ctl.say(t);
-                    }
-                    settle(panes, focus, cols, rows);
-                }
+            if !ctl.ask_close(panes, f) && close_in_grid(ctl, panes, focus, f)? {
+                return Ok(true);
             }
         }
         Act::Waiting => {
@@ -3281,12 +3391,16 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
         limits_checked: None,
         last_autoscroll: std::time::Instant::now(),
         input_at: std::time::Instant::now(),
+        closing: None,
+        echo: None,
     };
     if let Some(t) = toast {
         ctl.say(t);
     }
     loop {
+        let at = std::time::Instant::now();
         keeper.tick(panes, *focus);
+        crate::timing::slow("layout save", at.elapsed(), 100, "");
         // Send the post-resize Ctrl+L to any Claude pane whose resize has
         // settled (see `RESIZE_NUDGE`).
         let now = std::time::Instant::now();
@@ -3302,6 +3416,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
         if ctl.limits_checked.map_or(true, |at| now.duration_since(at) >= QUOTA_EVERY) {
             ctl.limits_checked = Some(now);
             let (reached, changed) = check_limits(panes, &mut keeper.told);
+            crate::timing::slow("limit check", now.elapsed(), 100, "");
             ctl.force |= changed;
             for account in reached {
                 let way = if agent::of(&account).can_hand_off() { ": Ctrl+\\ o to hand off" } else { "" };
@@ -3362,13 +3477,36 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
             // gap between "cursor off" and "back on" to look like a fast
             // blink instead of one clean frame.
             let toast = ctl.toast.as_ref().map(|(m, _)| m.clone());
-            let (lines, cursor) = compose_frame(panes, *focus, cols, rows, &mut ctl.side, toast.as_deref(), ctl.leader, ctl.sel);
+            let at = std::time::Instant::now();
+            // A pane that ended by itself has nothing left to confirm.
+            let asked = ctl.closing.and_then(|id| panes.iter().position(|p| p.meta.id == id));
+            if asked.is_none() {
+                ctl.closing = None;
+            }
+            let question = asked.map(|i| close_question(panes, i));
+            let (lines, cursor) = compose_frame(panes, *focus, cols, rows, &mut ctl.side, toast.as_deref(), ctl.leader, ctl.sel, question.as_deref());
             let body = ui::repaint_diff(&ctl.prev, &lines);
             ctl.prev = lines;
             let frame = format!("\x1b[?25l{body}{cursor}");
             let mut out = std::io::stdout();
+            let composed = at.elapsed();
             let _ = out.write_all(frame.as_bytes());
             let _ = out.flush();
+            crate::timing::slow("frame build", composed, 100, "");
+            crate::timing::slow("frame write", at.elapsed() - composed, 100, &format!("{} bytes", frame.len()));
+        }
+        // Timed to the frame carrying the pane's next output. A pane that is
+        // streaming answers sooner than the key itself is echoed.
+        if let Some(echo) = &ctl.echo {
+            let pane = panes.iter().find(|p| p.meta.id == echo.pane);
+            let answered = pane.filter(|p| dirty && p.gen.load(Ordering::Relaxed) != echo.gen);
+            if let Some(p) = answered {
+                let note = format!("{}, after {} s idle{}", p.meta.profile, echo.idle.as_secs(), if echo.nudged { ", ctrl+L sent" } else { "" });
+                crate::timing::slow("key echo", echo.at.elapsed(), SLOW_ECHO_MS, &note);
+            }
+            if answered.is_some() || pane.is_none() || echo.at.elapsed() > NO_ECHO {
+                ctl.echo = None;
+            }
         }
 
         // Holding the button above or below the pane keeps scrolling it and
@@ -3415,7 +3553,9 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                                 ctl.pending = events.split_off(used.min(events.len()));
                                 let pane = &panes[*focus];
                                 let bracketed = pane.parser.lock().is_ok_and(|p| p.screen().bracketed_paste());
-                                send_to_pane(pane, &paste_bytes(&text, bracketed));
+                                if ctl.closing.take().is_none() {
+                                    send_to_pane(pane, &paste_bytes(&text, bracketed));
+                                }
                                 ctl.typed.clear();
                                 ctl.sel = None;
                                 ctl.force = true;
@@ -3448,6 +3588,29 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                     // umbr can resume it, also with Ctrl+B.
                     if ctrl && k.code == KeyCode::Char('b') {
                         return Ok(LoopExit::Detach);
+                    }
+                    // The answer to "Close pane?".
+                    if let Some(id) = ctl.closing.take() {
+                        ctl.force = true;
+                        let asked = panes.iter().position(|p| p.meta.id == id);
+                        if let Some(idx) = asked.filter(|_| confirms_close(k.code, ctrl, alt)) {
+                            ctl.prev.clear();
+                            if ctl.side.focus {
+                                // The list's own close, which keeps its place.
+                                ctl.side.cursor = sidebar::pane_key(id);
+                                let (t, quit) = side_key(KeyCode::Char('x'), panes, focus, &mut ctl.side, cols, rows);
+                                if let Some(t) = t {
+                                    ctl.say(t);
+                                }
+                                if quit {
+                                    return Ok(LoopExit::Quit);
+                                }
+                            } else if close_in_grid(&mut ctl, panes, focus, idx)? {
+                                return Ok(LoopExit::Quit);
+                            }
+                            mark_all(panes);
+                        }
+                        continue;
                     }
                     // The key after the leader picks a command; pressing the
                     // leader twice sends a literal one to the pane.
@@ -3497,6 +3660,15 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                             }
                             continue;
                         }
+                        if k.code == KeyCode::Char('x') {
+                            let tree = sidebar::build_tree(panes, &ctl.side.collapsed);
+                            let row = tree.iter().find(|r| r.key() == ctl.side.cursor).or_else(|| tree.first());
+                            if let Some(&sidebar::TreeRow::Pane { idx, .. }) = row {
+                                if ctl.ask_close(panes, idx) {
+                                    continue;
+                                }
+                            }
+                        }
                         let (t, quit) = side_key(k.code, panes, focus, &mut ctl.side, cols, rows);
                         if let Some(t) = t {
                             ctl.say(t);
@@ -3540,7 +3712,16 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                         _ => ctl.typed.clear(),
                     }
                     if let Some(bytes) = key_bytes(k.code, ctrl, alt, shift) {
-                        send_to_pane(&panes[*focus], &bytes);
+                        let pane = &panes[*focus];
+                        // Only keys that change the line are sure to be echoed.
+                        let timed = matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace) && !ctrl && !alt;
+                        let at = std::time::Instant::now();
+                        let idle = pane.last_input.lock().map(|t| at.duration_since(*t)).unwrap_or_default();
+                        let gen = pane.gen.load(Ordering::Relaxed);
+                        let nudged = send_to_pane(pane, &bytes);
+                        if timed && ctl.echo.is_none() {
+                            ctl.echo = Some(Echo { at, pane: pane.meta.id, gen, nudged, idle });
+                        }
                     }
                 }
                 Event::Resize(mut cols, mut rows) => {
@@ -3566,7 +3747,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                             // dropping it (unlikely to happen — scrolling
                             // to zoom and typing at the same time — but
                             // free to handle).
-                            Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) && !ctl.side.focus && !ctl.leader => {
+                            Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) && !ctl.side.focus && !ctl.leader && ctl.closing.is_none() => {
                                 if let Some(bytes) = key_bytes(k.code, k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT), k.modifiers.contains(KeyModifiers::SHIFT)) {
                                     send_to_pane(&panes[*focus], &bytes);
                                 }
@@ -3609,6 +3790,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                         // takes it away from the terminal: press, drag, release
                         // copies the selection.
                         MouseEventKind::Down(MouseButton::Left) => {
+                            ctl.closing = None;
                             ctl.sel = None;
                             ctl.dragging = false;
                             ctl.click = false;

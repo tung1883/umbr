@@ -36,6 +36,7 @@ pub mod pins;
 pub mod plugin;
 pub mod sessions;
 pub mod sync;
+pub mod timing;
 pub mod toc;
 pub mod transcript;
 pub mod handoff;

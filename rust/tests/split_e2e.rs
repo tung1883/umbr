@@ -303,3 +303,44 @@ fn the_same_session_there_is_used_as_it_is() {
     run.send(b"\r");
     run.wait_for(&format!("READY alpha resumed {id}"), 20);
 }
+
+#[test]
+fn closing_a_pane_asks_first() {
+    let run = Run::start("confirm", &["alpha", "beta"], &[]);
+    run.wait_for("READY alpha fresh", 20);
+    run.wait_for("READY beta fresh", 20);
+    // F8, then any key but yes: the pane stays.
+    run.send(b"\x1b[19~");
+    run.wait_for("Close pane 1 (alpha)?", 10);
+    run.send(b"n");
+    run.wait_until_gone("Close pane 1", 10);
+    run.never("total 1", 2);
+    // F8, then y: it goes.
+    run.send(b"\x1b[19~");
+    run.wait_for("Close pane 1 (alpha)?", 10);
+    run.send(b"y");
+    run.wait_for("total 1", 10);
+}
+
+#[test]
+fn the_add_pane_picker_fills_in_its_sessions() {
+    let run = Run::start("picker", &["alpha", "beta"], &[]);
+    run.wait_for("READY alpha fresh", 20);
+    run.wait_for("READY beta fresh", 20);
+    // A session kept for the folder umbr runs in.
+    let work = run.data.parent().unwrap().join("work");
+    let kept = run.data.join("profiles").join("alpha").join("projects").join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    let turn = serde_json::json!({"type": "user", "cwd": work, "message": {"role": "user", "content": "seeded prompt"}});
+    std::fs::write(kept.join("11111111-1111-1111-1111-111111111111.jsonl"), format!("{turn}\n")).unwrap();
+    // F7: the sessions arrive after the picker is drawn, with no key pressed.
+    run.send(b"\x1b[18~");
+    run.wait_for("Add a pane", 10);
+    run.wait_for("seeded prompt", 10);
+    run.wait_until_gone("loading sessions", 10);
+    run.send(b"\x1b");
+    run.wait_for("F8 close", 10);
+    assert!(run.data.join("folder-cache.json").is_file());
+    let timing = std::fs::read_to_string(run.data.join("timing.log")).unwrap_or_default();
+    assert!(timing.contains("picker shown"), "{timing}");
+}

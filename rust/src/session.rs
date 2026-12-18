@@ -358,6 +358,79 @@ pub fn session_cwd(path: &std::path::Path) -> String {
     String::new()
 }
 
+/// The folder of each transcript, remembered on disk. A transcript names its
+/// folder in its first lines and keeps it, so each file is opened once: opening
+/// hundreds of files that are not cached can take many seconds.
+#[derive(Default)]
+struct FolderCache {
+    map: std::collections::HashMap<String, String>,
+    dirty: bool,
+}
+
+impl FolderCache {
+    fn load(path: &std::path::Path) -> FolderCache {
+        let map = fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        FolderCache { map, dirty: false }
+    }
+
+    fn get(&self, file: &std::path::Path) -> Option<String> {
+        self.map.get(file.to_string_lossy().as_ref()).cloned()
+    }
+
+    /// An empty folder is not kept: the file may not have said it yet.
+    fn put(&mut self, file: &std::path::Path, folder: &str) {
+        if !folder.is_empty() {
+            self.map.insert(file.to_string_lossy().into_owned(), folder.to_string());
+            self.dirty = true;
+        }
+    }
+
+    fn save(&mut self, path: &std::path::Path) {
+        if !self.dirty {
+            return;
+        }
+        // Entries for sessions that no longer exist would pile up forever.
+        if self.map.len() > 5000 {
+            self.map.retain(|k, _| std::path::Path::new(k).exists());
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if serde_json::to_string(&self.map).is_ok_and(|json| fs::write(&tmp, json).is_ok()) && fs::rename(&tmp, path).is_ok() {
+            self.dirty = false;
+        }
+    }
+}
+
+/// `session_cwd` of each file, reading only those not seen before.
+fn folders_of(files: &[SessionFile]) -> Vec<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<FolderCache>> = std::sync::OnceLock::new();
+    let path = paths::root().join("folder-cache.json");
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(FolderCache::load(&path)));
+
+    let mut found: Vec<Option<String>> = match cache.lock() {
+        Ok(c) => files.iter().map(|f| c.get(&f.file)).collect(),
+        Err(_) => vec![None; files.len()],
+    };
+    let unread: Vec<usize> = (0..files.len()).filter(|&i| found[i].is_none()).collect();
+    // The reads are independent, so spread them across a small worker pool.
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let chunk_size = unread.len().div_ceil(workers).max(1);
+    let read: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unread.chunks(chunk_size).map(|chunk| scope.spawn(move || chunk.iter().map(|&i| (i, session_cwd(&files[i].file))).collect::<Vec<_>>())).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    // Not locked while reading: another account may be loading at once.
+    if let Ok(mut c) = cache.lock() {
+        for (i, folder) in &read {
+            c.put(&files[*i].file, folder);
+        }
+        c.save(&path);
+    }
+    for (i, folder) in read {
+        found[i] = Some(folder);
+    }
+    found.into_iter().map(Option::unwrap_or_default).collect()
+}
+
 /// Sessions grouped by project folder, each group's sessions newest-first.
 /// Groups themselves come out ordered by their own most recent session:
 /// `session_files` already returns newest-first, so a folder's position the
@@ -366,30 +439,7 @@ pub fn session_cwd(path: &std::path::Path) -> String {
 pub fn grouped_sessions(profile: &str) -> Vec<SessionGroup> {
     let files = session_files(profile);
 
-    // `session_cwd` is cheap per call but this is still one file open+read
-    // per session — with a couple hundred sessions that serially adds up to
-    // real, visible latency. The reads are independent, so spread them
-    // across a small worker pool; grouping itself stays single-threaded and
-    // order-preserving, using the results once every read is back.
-    let mut cwds: Vec<String> = vec![String::new(); files.len()];
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    let chunk_size = files.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let base = chunk_idx * chunk_size;
-                scope.spawn(move || (base, chunk.iter().map(|f| session_cwd(&f.file)).collect::<Vec<_>>()))
-            })
-            .collect();
-        for h in handles {
-            let (base, results) = h.join().unwrap();
-            for (i, r) in results.into_iter().enumerate() {
-                cwds[base + i] = r;
-            }
-        }
-    });
+    let cwds = folders_of(&files);
 
     let mut order: Vec<String> = Vec::new();
     let mut map: std::collections::HashMap<String, Vec<SessionFile>> = std::collections::HashMap::new();
@@ -620,5 +670,25 @@ mod bench {
             let _ = session_preview(&s.file);
             println!("session_preview largest: {:?}", t.elapsed());
         }
+    }
+}
+
+#[cfg(test)]
+mod folder_cache_tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_remembered_across_runs() {
+        let dir = std::env::temp_dir().join(format!("umbr-folders-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("folder-cache.json");
+        let mut first = FolderCache::load(&path);
+        first.put(std::path::Path::new("a.jsonl"), "C:/p");
+        first.put(std::path::Path::new("empty.jsonl"), "");
+        first.save(&path);
+        let again = FolderCache::load(&path);
+        assert_eq!(again.get(std::path::Path::new("a.jsonl")).as_deref(), Some("C:/p"));
+        assert_eq!(again.get(std::path::Path::new("empty.jsonl")), None);
+        let _ = fs::remove_dir_all(dir);
     }
 }

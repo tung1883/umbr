@@ -279,6 +279,8 @@ When session wrapping is on, each action that opens Claude (an account, resume, 
 Umbr saves the open panes: account, folder, worktree, layout and the Claude session of each pane (it also records `/clear` and `/resume`). At the next start, it asks if you want to restore them. On the home screen, `o` lists the saved layouts, and `d` removes one.
 
 - `Ctrl+Q`, a closed window, a crash or a restart of the computer keep all panes. Umbr removes a pane that you close (`F8`) or that stops correctly (`/exit`). It keeps a pane that fails.
+- `F8`, `Ctrl+\ x` and `x` in the pane list ask before they close a pane. `y` or `Enter` closes it. Any other key keeps it.
+- Umbr records slow moments (key echo, the add-pane picker, saving) in `timing.log` in its data folder. The log holds times and account names, not what you type.
 - If the folder, worktree or account of a pane is missing, umbr does not restore the pane and tells you why.
 - Umbr saves only panes. It does not save sessions that you open with session wrapping off.
 - The record of `/clear` and `/resume` uses a hook in the umbr plugin. Thus it is off with `UMBR_NO_PLUGIN=1`.

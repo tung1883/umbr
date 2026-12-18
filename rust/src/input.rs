@@ -56,18 +56,29 @@ pub fn vim_jump(key: &Key, selected: &mut usize, len: usize, half: usize, allow_
 }
 
 pub fn read_key() -> std::io::Result<Key> {
+    Ok(read_key_until(|| false)?.expect("waits for a key until one comes"))
+}
+
+/// `read_key` that also gives up, with `None`, once `ready` says there is
+/// something else to draw.
+pub fn read_key_until(mut ready: impl FnMut() -> bool) -> std::io::Result<Option<Key>> {
     loop {
+        while !event::poll(std::time::Duration::from_millis(30))? {
+            if ready() {
+                return Ok(None);
+            }
+        }
         match event::read()? {
             Event::Key(k) => {
                 // Windows can report both Press and Release under some
                 // terminal modes; only act on Press (and held-key Repeat).
                 if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    return Ok(Key {
+                    return Ok(Some(Key {
                         code: k.code,
                         ctrl: k.modifiers.contains(KeyModifiers::CONTROL),
                         shift: k.modifiers.contains(KeyModifiers::SHIFT),
                         alt: k.modifiers.contains(KeyModifiers::ALT),
-                    });
+                    }));
                 }
             }
             // Every screen's loop is render-then-read-key, so returning
@@ -79,7 +90,7 @@ pub fn read_key() -> std::io::Result<Key> {
             // catch-all as a harmless no-op — the point is the redraw
             // that already happens right before this call returns.
             Event::Resize(_, _) => {
-                return Ok(Key { code: KeyCode::Null, ctrl: false, shift: false, alt: false });
+                return Ok(Some(Key { code: KeyCode::Null, ctrl: false, shift: false, alt: false }));
             }
             _ => {}
         }
