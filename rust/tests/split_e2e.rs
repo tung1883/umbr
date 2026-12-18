@@ -344,3 +344,21 @@ fn the_add_pane_picker_fills_in_its_sessions() {
     let timing = std::fs::read_to_string(run.data.join("timing.log")).unwrap_or_default();
     assert!(timing.contains("picker shown"), "{timing}");
 }
+
+/// A key press and release as Windows reports them, for keys that plain bytes
+/// cannot express (win32-input-mode: virtual key, character, modifier state).
+fn windows_key(vk: u16, ch: char, state: u32) -> String {
+    let code = ch as u32;
+    format!("\x1b[{vk};0;{code};1;{state};1_\x1b[{vk};0;{code};0;{state};1_")
+}
+
+#[test]
+fn letters_typed_with_altgr_arrive_alone() {
+    let run = Run::start("altgr", &["alpha", "beta"], &[("FAKE_RAW", "1")]);
+    run.wait_for("RAW", 20);
+    run.wait_for("READY beta fresh", 20);
+    // US-International reports AltGr as right Alt with left Ctrl.
+    const ALTGR: u32 = 0x0001 | 0x0008;
+    run.send(format!("ch{}nh {}ng\r", windows_key(0x49, 'í', ALTGR), windows_key(0x41, 'á', ALTGR)).as_bytes());
+    run.wait_for("GOT:alpha:chính áng", 10);
+}

@@ -2,7 +2,7 @@
 // exactly once for the whole session (in ui::Terminal::enter) and every
 // screen just calls this blocking read in a loop — there is no per-screen
 // enable/disable to get wrong, which is what caused the stdin-wedging bug.
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Key {
@@ -59,6 +59,17 @@ pub fn read_key() -> std::io::Result<Key> {
     Ok(read_key_until(|| false)?.expect("waits for a key until one comes"))
 }
 
+/// AltGr, which types characters on many layouts (á and í on US-International),
+/// reaches a program as Ctrl with Alt, typed or pasted. Such a character is
+/// plain text; Ctrl+Alt with an ASCII letter or digit stays a shortcut.
+pub fn without_altgr(mut k: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if matches!(k.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric()) && k.modifiers.contains(both) {
+        k.modifiers.remove(both);
+    }
+    k
+}
+
 /// `read_key` that also gives up, with `None`, once `ready` says there is
 /// something else to draw.
 pub fn read_key_until(mut ready: impl FnMut() -> bool) -> std::io::Result<Option<Key>> {
@@ -70,6 +81,7 @@ pub fn read_key_until(mut ready: impl FnMut() -> bool) -> std::io::Result<Option
         }
         match event::read()? {
             Event::Key(k) => {
+                let k = without_altgr(k);
                 // Windows can report both Press and Release under some
                 // terminal modes; only act on Press (and held-key Repeat).
                 if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -94,5 +106,21 @@ pub fn read_key_until(mut ready: impl FnMut() -> bool) -> std::io::Result<Option
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod altgr_tests {
+    use super::*;
+
+    #[test]
+    fn altgr_characters_are_plain_text() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let left = |c| without_altgr(KeyEvent::new(KeyCode::Char(c), both)).modifiers;
+        for c in ['í', 'á', 'é', '@', '{', '\\'] {
+            assert_eq!(left(c), KeyModifiers::NONE, "{c}");
+        }
+        assert_eq!(left('a'), both);
+        assert_eq!(left('1'), both);
     }
 }

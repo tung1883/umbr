@@ -7,8 +7,25 @@
 //!     this account and the session is a new one,
 //!   - exits quietly, when `FAKE_EXIT` names this account and the session is
 //!     a new one, or
-//!   - echoes every line it is typed.
+//!   - echoes every line it is typed. With `FAKE_RAW` set it reads the keys
+//!     unprocessed, as Claude Code does, and shows any Esc among them.
 use std::io::{BufRead, Write};
+
+/// Keys as VT bytes, one by one: no line editing, no echo.
+#[cfg(windows)]
+fn raw_input() {
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut core::ffi::c_void;
+        fn SetConsoleMode(handle: *mut core::ffi::c_void, mode: u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+    // SAFETY: plain calls on this process's own input handle.
+    unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), VIRTUAL_TERMINAL_INPUT) };
+}
+
+#[cfg(not(windows))]
+fn raw_input() {}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +56,24 @@ fn main() {
     }
     if !resumed && named("FAKE_EXIT") {
         std::thread::sleep(std::time::Duration::from_millis(300));
+        return;
+    }
+    if std::env::var_os("FAKE_RAW").is_some() {
+        raw_input();
+        writeln!(out, "RAW").unwrap();
+        out.flush().unwrap();
+        let (mut line, mut buf) = (Vec::new(), [0u8; 256]);
+        while let Ok(n @ 1..) = std::io::Read::read(&mut std::io::stdin(), &mut buf) {
+            for &b in &buf[..n] {
+                if b == b'\r' {
+                    writeln!(out, "GOT:{account}:{}", String::from_utf8_lossy(&line).replace('\x1b', "<ESC>")).unwrap();
+                    out.flush().unwrap();
+                    line.clear();
+                } else if b != 0x0c {
+                    line.push(b);
+                }
+            }
+        }
         return;
     }
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {

@@ -3573,6 +3573,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
             // A paste was dealt with above; an empty one matches nothing.
             match next.unwrap_or_else(|| Event::Paste(String::new())) {
                 Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                    let k = crate::input::without_altgr(k);
                     if ctl.sel.take().is_some() {
                         ctl.force = true;
                     }
@@ -3748,6 +3749,7 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
                             // to zoom and typing at the same time — but
                             // free to handle).
                             Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) && !ctl.side.focus && !ctl.leader && ctl.closing.is_none() => {
+                                let k = crate::input::without_altgr(k);
                                 if let Some(bytes) = key_bytes(k.code, k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT), k.modifiers.contains(KeyModifiers::SHIFT)) {
                                     send_to_pane(&panes[*focus], &bytes);
                                 }
