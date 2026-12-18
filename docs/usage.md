@@ -168,7 +168,7 @@ Each time the statusline shows, the umbr hook writes `.umbr-quota.json` into the
 
 When you stop Claude, umbr reads this file. If the profile used 95% or more in one of the two windows, umbr selects the other profile with the lowest saved usage. It copies the session to that profile and asks if you want to continue there. A window with a reset time in the past does not count. With plain Claude, this occurs immediately after the Claude process stops.
 
-In the panes of umbr, umbr does a check of the file each few seconds. When the account of a pane gets to its limit, umbr marks the pane `limit` and tells you one time. To move the session of the focused pane to a different account, push `Ctrl+\` and then `o`. The session continues in the same position. You can do this on each Claude pane at all times. Umbr refuses if the target account already has a copy of that session.
+In the panes of umbr, umbr does a check of the file each few seconds. From 95% of a limit, umbr marks the pane `near` and shows the number and the reset time at the top. At 100%, it marks the pane `limit`. It tells you one time in each limit period. To move the session of the focused pane to a different account, push `Ctrl+\` and then `o`. The session continues in the same position. You can do this on each Claude pane at all times. Umbr refuses if the target account already has a copy of that session.
 
 ## Transcript editor (umbr)
 

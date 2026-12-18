@@ -430,3 +430,19 @@ fn resuming_a_session_whose_folder_is_gone_offers_to_create_it() {
     run.wait_for("READY alpha resumed", 20);
     assert!(gone.is_dir());
 }
+
+#[test]
+fn the_header_shows_how_near_the_limit_an_account_is() {
+    let run = Run::start("near", &["alpha", "beta"], &[]);
+    run.wait_for("READY beta fresh", 20);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let reading = |pct: f64| {
+        let quota = serde_json::json!({"five_pct": pct, "seven_pct": 10.0, "five_resets_at": now + 2400.0, "seven_resets_at": null, "updated_ms": now * 1000.0});
+        std::fs::write(run.data.join("profiles").join("alpha").join(".umbr-quota.json"), quota.to_string()).unwrap();
+    };
+    reading(96.0);
+    run.wait_for("alpha 5h 96% · resets in", 20);
+    assert!(!run.screen().contains("at limit"));
+    reading(100.0);
+    run.wait_for("alpha at limit · resets in", 20);
+}

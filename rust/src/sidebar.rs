@@ -43,8 +43,10 @@ pub struct PaneMeta {
     pub last_focus: u64,
     /// Set when the pane works in its own git worktree.
     pub worktree: Option<WorktreeInfo>,
-    /// The pane's account is at its usage limit.
+    /// The pane's account is at or near its usage limit.
     pub limited: bool,
+    /// It is all the way there.
+    pub full: bool,
 }
 
 /// A pane's git worktree (see `worktree.rs`).
@@ -308,8 +310,10 @@ fn fit(s: &str, w: usize) -> String {
 /// The badge for a pane: its account's limit matters more than what the
 /// program last reported.
 pub fn badge(m: &PaneMeta) -> Option<(&'static str, fn(&str) -> String)> {
-    if m.limited {
+    if m.full {
         Some(("limit", color::red))
+    } else if m.limited {
+        Some(("near", color::yellow))
     } else {
         status_badge(m.status)
     }
@@ -441,7 +445,7 @@ mod tests {
     use super::*;
 
     fn pane(id: u64, profile: &str, project: &str, mode: Mode, status: Status, last: u64) -> PaneMeta {
-        PaneMeta { id, profile: profile.into(), project: PathBuf::from(project), title: format!("claude {id}"), shell: false, mode, status, last_focus: last, worktree: None, limited: false }
+        PaneMeta { id, profile: profile.into(), project: PathBuf::from(project), title: format!("claude {id}"), shell: false, mode, status, last_focus: last, worktree: None, limited: false, full: false }
     }
 
     fn modes(v: &[PaneMeta]) -> Vec<Mode> {

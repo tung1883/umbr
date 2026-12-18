@@ -49,16 +49,41 @@ fn live_pct(pct: Option<f64>, resets_at: Option<f64>, now_secs: f64) -> f64 {
     }
 }
 
+/// Whether a window counts toward the limit now: at 95% or more, and not over.
+fn near(pct: Option<f64>, resets_at: Option<f64>, updated_ms: f64, now_secs: f64) -> bool {
+    let recent = now_secs * 1000.0 - updated_ms < UNDATED_LIMIT_MS;
+    pct.is_some_and(|p| p >= 95.0) && resets_at.filter(|&t| t > 0.0).map_or(recent, |t| t > now_secs)
+}
+
+/// What the split says about an account near or at its limit, and whether it
+/// is all the way there. None below 95%.
+pub fn notice_at(account: &str, q: &Quota, now_secs: f64) -> Option<(String, bool)> {
+    let windows: Vec<(&str, f64, f64)> = [("5h", q.five_pct, q.five_resets_at), ("7d", q.seven_pct, q.seven_resets_at)]
+        .into_iter()
+        .filter(|&(_, pct, resets)| near(pct, resets, q.updated_ms, now_secs))
+        .map(|(name, pct, resets)| (name, pct.unwrap_or(0.0), resets.unwrap_or(0.0)))
+        .collect();
+    let full = windows.iter().any(|w| w.1 >= 100.0);
+    // A full window outranks a nearly full one; then the one that resets last.
+    let (name, pct, resets) = windows.into_iter().filter(|w| !full || w.1 >= 100.0).max_by(|a, b| a.2.total_cmp(&b.2))?;
+    let mut text = if full { format!("{account} at limit") } else { format!("{account} {name} {:.0}%", pct.floor()) };
+    if resets > 0.0 {
+        text.push_str(&format!(" · resets {}", in_text(resets, now_secs)));
+    }
+    Some((text, full))
+}
+
+/// `notice_at` the present moment.
+pub fn notice(account: &str, q: &Quota) -> Option<(String, bool)> {
+    notice_at(account, q, now_secs())
+}
+
 /// When either window is at/near its cap now, the limit period: the window's
 /// reset time, or 0 when it has none. 95% instead of 100% because Claude Code
 /// stops issuing turns slightly before the reported number reaches an exact
 /// 100.
 pub fn limit_at(q: &Quota, now_secs: f64) -> Option<u64> {
-    let recent = now_secs * 1000.0 - q.updated_ms < UNDATED_LIMIT_MS;
-    let full = |pct: Option<f64>, resets_at: Option<f64>| {
-        let dated = resets_at.filter(|&t| t > 0.0);
-        (pct.is_some_and(|p| p >= 95.0) && dated.map_or(recent, |t| t > now_secs)).then(|| dated.unwrap_or(0.0) as u64)
-    };
+    let full = |pct: Option<f64>, resets_at: Option<f64>| near(pct, resets_at, q.updated_ms, now_secs).then(|| resets_at.filter(|&t| t > 0.0).unwrap_or(0.0) as u64);
     // With both full, the one that resets last is what holds the account.
     full(q.five_pct, q.five_resets_at).max(full(q.seven_pct, q.seven_resets_at))
 }
@@ -142,9 +167,10 @@ pub fn describe_at(q: &Quota, now_secs: f64) -> String {
         return "usage unknown".to_string();
     }
     if let Some(period) = limit_at(q, now_secs) {
+        let word = if notice_at("", q, now_secs).is_some_and(|n| n.1) { "at limit" } else { "near limit" };
         parts.push(match period {
-            0 => "at limit".to_string(),
-            t => format!("at limit, resets {}", in_text(t as f64, now_secs)),
+            0 => word.to_string(),
+            t => format!("{word}, resets {}", in_text(t as f64, now_secs)),
         });
     }
     let age_h = (now_secs * 1000.0 - q.updated_ms) / 3_600_000.0;
@@ -198,12 +224,22 @@ mod tests {
     }
 
     #[test]
+    fn a_nearly_full_account_shows_its_number_and_a_full_one_says_so() {
+        let now = 1_000_000.0;
+        let q = |five: f64, seven: f64| Quota { five_pct: Some(five), five_resets_at: Some(now + 2400.0), seven_pct: Some(seven), seven_resets_at: Some(now + 7200.0), updated_ms: now * 1000.0 };
+        assert_eq!(notice_at("w", &q(96.0, 10.0), now), Some(("w 5h 96% · resets in 40m".to_string(), false)));
+        assert_eq!(notice_at("w", &q(99.7, 10.0), now), Some(("w 5h 99% · resets in 40m".to_string(), false)));
+        assert_eq!(notice_at("w", &q(100.0, 97.0), now), Some(("w at limit · resets in 40m".to_string(), true)));
+        assert_eq!(notice_at("w", &q(94.0, 10.0), now), None);
+    }
+
+    #[test]
     fn describes_windows_limit_and_stale_readings() {
         let now = 1_000_000.0;
         let fresh = Quota { five_pct: Some(34.4), seven_pct: Some(12.0), five_resets_at: None, seven_resets_at: None, updated_ms: now * 1000.0 - 60_000.0 };
         assert_eq!(describe_at(&fresh, now), "5h 34% · 7d 12%");
         let full = Quota { five_pct: Some(97.0), seven_pct: Some(40.0), five_resets_at: Some(now + 7200.0), seven_resets_at: None, updated_ms: now * 1000.0 };
-        assert_eq!(describe_at(&full, now), "5h 97% · 7d 40% · at limit, resets in 2h");
+        assert_eq!(describe_at(&full, now), "5h 97% · 7d 40% · near limit, resets in 2h");
         let old = Quota { five_pct: Some(10.0), seven_pct: None, five_resets_at: None, seven_resets_at: None, updated_ms: (now - 3.0 * 86400.0) * 1000.0 };
         assert_eq!(describe_at(&old, now), "5h 10% · reading 3d old");
         assert_eq!(describe_at(&Quota::default(), now), "usage unknown");

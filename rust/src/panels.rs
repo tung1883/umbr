@@ -35,6 +35,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct Pane {
+    /// What the header says about the account's limit (`quota::notice`).
+    notice: Option<String>,
     /// Everything the pane list and the mode rules need (see `sidebar.rs`).
     meta: PaneMeta,
     parser: Arc<Mutex<vt100::Parser>>,
@@ -467,8 +469,9 @@ fn spawn_pane_cmd(
         last_focus: 0,
         worktree: None,
         limited: false,
+        full: false,
     };
-    Ok(Pane { meta, parser, writer, master: pair.master, child, dirty, gen, rows_cache: Mutex::new(None), reported, sysprompt_tmp, claude, session_id: None, agent: Agent::Claude, started: std::time::SystemTime::now(), track: None, home: None, nudge_at: Mutex::new(None), last_input: Mutex::new(std::time::Instant::now()), notified_at: None, sub_notified_at: None })
+    Ok(Pane { notice: None, meta, parser, writer, master: pair.master, child, dirty, gen, rows_cache: Mutex::new(None), reported, sysprompt_tmp, claude, session_id: None, agent: Agent::Claude, started: std::time::SystemTime::now(), track: None, home: None, nudge_at: Mutex::new(None), last_input: Mutex::new(std::time::Instant::now()), notified_at: None, sub_notified_at: None })
 }
 
 /// Appends `;<sgr color params>` for one colour to an SGR sequence being built.
@@ -1679,23 +1682,33 @@ fn name_pane(panes: &[Pane], pane: &mut Pane) {
 /// How often the panes' accounts are checked for a usage limit.
 const QUOTA_EVERY: Duration = Duration::from_secs(5);
 
-/// Marks the panes whose account is at its limit and returns the accounts that
-/// newly reached it, and whether any mark changed.
-fn check_limits(panes: &mut [Pane], told: &mut std::collections::HashMap<String, u64>) -> (Vec<String>, bool) {
+/// Marks the panes whose account is at or near its limit and returns what to
+/// say about those that newly are, and whether anything shown changed.
+fn check_limits(panes: &mut [Pane], told: &mut std::collections::HashMap<String, u64>) -> (Vec<(String, String)>, bool) {
     find_new_sessions(panes);
-    let mut limits: std::collections::BTreeMap<String, Option<u64>> = Default::default();
+    let mut limits: std::collections::BTreeMap<String, (Option<u64>, Option<(String, bool)>)> = Default::default();
     let (mut news, mut changed) = (Vec::new(), false);
     for pane in panes.iter_mut().filter(|p| p.claude) {
         let account = pane.meta.profile.clone();
-        let limit = *limits.entry(account.clone()).or_insert_with(|| {
-            let limit = quota::load(&account).and_then(|q| quota::limit(&q));
-            if quota::announce(told, &account, limit) {
-                news.push(account.clone());
-            }
-            limit
-        });
-        changed |= pane.meta.limited != limit.is_some();
-        pane.meta.limited = limit.is_some();
+        let (limit, notice) = limits
+            .entry(account.clone())
+            .or_insert_with(|| {
+                let q = quota::load(&account);
+                let limit = q.as_ref().and_then(quota::limit);
+                let notice = q.as_ref().and_then(|q| quota::notice(&account, q));
+                if quota::announce(told, &account, limit) {
+                    if let Some((text, _)) = &notice {
+                        news.push((account.clone(), text.clone()));
+                    }
+                }
+                (limit, notice)
+            })
+            .clone();
+        let full = notice.as_ref().is_some_and(|n| n.1);
+        let text = notice.map(|n| n.0);
+        // The text counts down to the reset, so it changes by itself.
+        changed |= pane.meta.limited != limit.is_some() || pane.meta.full != full || pane.notice != text;
+        (pane.meta.limited, pane.meta.full, pane.notice) = (limit.is_some(), full, text);
     }
     (news, changed)
 }
@@ -1766,7 +1779,7 @@ fn hand_off_pane(panes: &mut [Pane], focus: usize, profiles: &[Profile]) -> Resu
             return Ok((Some(format!("handoff failed: {e}")), false));
         }
     };
-    new.meta = PaneMeta { profile: to.clone(), limited: false, status: Status::Unknown, title: String::new(), ..old.meta.clone() };
+    new.meta = PaneMeta { profile: to.clone(), limited: false, full: false, status: Status::Unknown, title: String::new(), ..old.meta.clone() };
     name_pane(panes, &mut new);
     let mut replaced = std::mem::replace(&mut panes[focus], new);
     let _ = replaced.child.kill();
@@ -2659,13 +2672,21 @@ fn compose_frame(panes: &[Pane], focus: usize, cols: u16, rows: u16, side: &mut 
         panes.len()
     );
     // Stays until the limit resets or the pane moves: the toast is brief.
-    let mut limited: Vec<&str> = panes.iter().filter(|p| p.meta.limited).map(|p| p.meta.profile.as_str()).collect();
-    limited.sort_unstable();
-    limited.dedup();
-    if !limited.is_empty() {
-        // The key is offered only where handing off works.
-        let way = if panes.iter().any(|p| p.meta.limited && p.agent.can_hand_off()) { ": Ctrl+\\ o" } else { "" };
-        head.push_str(&format!("   {}", ui::color::red(&format!("● {} at limit{way}", limited.join(", ")))));
+    for full in [true, false] {
+        let mut said: Vec<&str> = panes.iter().filter(|p| p.meta.full == full).filter_map(|p| p.notice.as_deref()).collect();
+        said.sort_unstable();
+        said.dedup();
+        if said.is_empty() {
+            continue;
+        }
+        let text = format!("● {}", said.join(", "));
+        if full {
+            // The key is offered only where handing off works.
+            let way = if panes.iter().any(|p| p.meta.full && p.agent.can_hand_off()) { ": Ctrl+\\ o" } else { "" };
+            head.push_str(&format!("   {}", ui::color::red(&format!("{text}{way}"))));
+        } else {
+            head.push_str(&format!("   {}", ui::color::yellow(&text)));
+        }
     }
     if blocked > 0 {
         head.push_str(&format!("   {}", ui::color::red(&format!("● {blocked} blocked"))));
@@ -3470,9 +3491,9 @@ fn run_loop_inner(panes: &mut Vec<Pane>, focus: &mut usize, profiles: &[Profile]
             let (reached, changed) = check_limits(panes, &mut keeper.told);
             crate::timing::slow("limit check", now.elapsed(), 100, "");
             ctl.force |= changed;
-            for account in reached {
+            for (account, what) in reached {
                 let way = if agent::of(&account).can_hand_off() { ": Ctrl+\\ o to hand off" } else { "" };
-                let message = format!("{account} hit its limit{way}");
+                let message = format!("{what}{way}");
                 notify::send(settings::notify_mode(), notify::Kind::NeedsInput, &message);
                 ctl.say(message);
                 ctl.force = true;
