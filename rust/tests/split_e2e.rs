@@ -362,3 +362,22 @@ fn letters_typed_with_altgr_arrive_alone() {
     run.send(format!("ch{}nh {}ng\r", windows_key(0x49, 'í', ALTGR), windows_key(0x41, 'á', ALTGR)).as_bytes());
     run.wait_for("GOT:alpha:chính áng", 10);
 }
+
+#[test]
+fn f6_switches_panes_while_one_is_full() {
+    let run = Run::start("full", &["alpha", "beta"], &[]);
+    run.wait_for("READY alpha fresh", 20);
+    run.wait_for("READY beta fresh", 20);
+    // F10 fills the screen with the first pane, F6 brings up the second.
+    run.send(b"\x1b[21~");
+    run.wait_until_gone("READY beta fresh", 10);
+    run.send(b"\x1b[17~");
+    run.wait_for("READY beta fresh", 10);
+    run.wait_until_gone("READY alpha fresh", 10);
+    run.send(b"hi\r");
+    run.wait_for("GOT:beta:", 10);
+    // Shift+F6 goes back.
+    run.send(b"\x1b[17;2~");
+    run.wait_for("READY alpha fresh", 10);
+    run.wait_until_gone("READY beta fresh", 10);
+}

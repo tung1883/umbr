@@ -3318,15 +3318,24 @@ fn act(a: Act, ctl: &mut Ctl, panes: &mut Vec<Pane>, focus: &mut usize, profiles
         }
         Act::Next | Act::Prev | Act::Jump(_) | Act::Move(_) => {
             if sidebar::full_index(panes).is_some() {
-                // Only the full pane is drawn: a number brings another one up.
-                match a {
-                    Act::Jump(k) => {
-                        if let Some(&t) = sidebar::numbered(panes).get(k.wrapping_sub(1)) {
-                            sidebar::set_mode(panes, focus, t, Mode::Full, cap);
-                            sidebar::focus_pane(panes, focus, t);
-                        }
+                // Only the full pane is drawn: a number, next or previous
+                // brings another one up in its place.
+                let numbered = sidebar::numbered(panes);
+                let n = numbered.len();
+                let at = numbered.iter().position(|&i| i == *focus);
+                let target = match a {
+                    Act::Jump(k) => numbered.get(k.wrapping_sub(1)).copied(),
+                    Act::Next => at.map(|p| numbered[(p + 1) % n]),
+                    Act::Prev => at.map(|p| numbered[(p + n - 1) % n]),
+                    _ => {
+                        ctl.say("a pane is full — F6 or a number switches");
+                        None
                     }
-                    _ => ctl.say("a pane is full — use the list (F2) or a number to switch"),
+                };
+                if let Some(t) = target {
+                    sidebar::set_mode(panes, focus, t, Mode::Full, cap);
+                    sidebar::focus_pane(panes, focus, t);
+                    settle(panes, focus, cols, rows);
                 }
             } else {
                 let drawn = sidebar::drawn(panes);
