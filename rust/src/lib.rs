@@ -360,7 +360,7 @@ pub(crate) fn open_folder_sessions(profiles: &[profiles::Profile], mark: i64, fr
         // folder the cockpit is in; the folder it started in is one entry away.
         let started = group.sessions.iter().find(|s| s.id == id).and_then(|s| sessions::started_folder(&s.file));
         let here = std::env::current_dir().map(|p| sessions::norm_path(&p.to_string_lossy())).unwrap_or_default();
-        let started_dir = started.filter(|p| !p.eq_ignore_ascii_case(&here) && std::path::Path::new(p).is_dir());
+        let started_dir = started.filter(|p| !p.eq_ignore_ascii_case(&here));
         let mut action_options = vec![
             picker::ListOption { label: "Resume here".into(), value: "resume".into(), note: Some(format!("continue it as '{from}'")) },
             picker::ListOption { label: "Hand off".into(), value: "handoff".into(), note: Some("copy it to another profile".into()) },
@@ -377,7 +377,7 @@ pub(crate) fn open_folder_sessions(profiles: &[profiles::Profile], mark: i64, fr
             action_options.retain(|o| matches!(o.value.as_str(), "resume" | "view"));
         }
         if let Some(dir) = &started_dir {
-            action_options.insert(1, picker::ListOption { label: "Resume in started folder".into(), value: "resume-start".into(), note: Some(format!("open Claude in {dir}")) });
+            action_options.insert(1, picker::ListOption { label: "Resume in started folder".into(), value: "resume-start".into(), note: Some(if std::path::Path::new(dir).is_dir() { format!("open Claude in {dir}") } else { format!("{dir} is gone: asks to create it") }) });
         }
         let choice = picker::choose_from_list(profiles, mark, "What do you want to do with it?", None, &action_options, None)?;
         let picker::ListChoice::Picked(action) = choice else {
@@ -604,6 +604,11 @@ fn restore_layout(profiles: &[profiles::Profile], saved: &workspace::Saved, sess
 /// account that hit its limit is offered a hand-off, which is opened in turn.
 fn dispatch(term: &mut ui::Terminal, profiles: &[profiles::Profile], mark: i64, request: OpenRequest, session: &mut Option<panels::Session>) -> Result<()> {
     if let Some(requests) = open::home_pane() {
+        if let Some(dir) = &request.dir {
+            if !panels::ensure_folder(profiles, dir)? {
+                return Ok(());
+            }
+        }
         if let Err(e) = open::send(&requests, &request) {
             ui::home_clear();
             eprintln!("{}", ui::color::red(&format!("Could not ask for a pane: {e}")));
@@ -613,6 +618,12 @@ fn dispatch(term: &mut ui::Terminal, profiles: &[profiles::Profile], mark: i64, 
     }
     let mut next = Some(request);
     while let Some(request) = next.take() {
+        // A hand-off offer or a session's own folder may have been deleted.
+        if let Some(dir) = &request.dir {
+            if !panels::ensure_folder(profiles, dir)? {
+                return Ok(());
+            }
+        }
         if settings::session_wrapped() {
             // Wrapped session: its own PTY, composited so /shell, F7 add-pane
             // and Ctrl+B work. Umbr keeps terminal ownership (no suspend).

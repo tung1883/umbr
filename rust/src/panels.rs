@@ -888,6 +888,22 @@ fn resume_target(profile: &str, session_id: &str, dir: std::path::PathBuf, queue
     Ok(Target { resume: Some(session_id.to_string()), ..Target::plain(profile, dir) })
 }
 
+/// True when `dir` is a folder, offering to make it again if it has been
+/// deleted: a session can only be continued in the folder it started in.
+pub(crate) fn ensure_folder(profiles: &[Profile], dir: &std::path::Path) -> Result<bool> {
+    if dir.exists() {
+        return Ok(dir.is_dir());
+    }
+    let option = |label: &str, value: &str| picker::ListOption { label: label.into(), value: value.into(), note: None };
+    let options = [option("Yes, create it", "yes"), option("No", "no")];
+    let title = format!("Folder {} is gone. Create it?", dir.display());
+    let answer = picker::choose_from_list(profiles, -1, &title, Some("it will be empty: the conversation comes back, the files do not"), &options, None)?;
+    if !matches!(answer, picker::ListChoice::Picked(v) if v == "yes") {
+        return Ok(false);
+    }
+    Ok(std::fs::create_dir_all(dir).is_ok())
+}
+
 /// A folder path for the folder column: home shortened, separators uniform.
 fn folder_label(path: &std::path::Path) -> String {
     sessions::short_path(&sessions::norm_path(&path.to_string_lossy()))
@@ -1162,6 +1178,8 @@ fn pick_pane_target(
                 if let Some(request) = sessions::pick(profiles)? {
                     let target = Target::requested(&request, cwd);
                     let id = request.resume.unwrap_or_default();
+                    // If it stays missing, `resume_target` says so.
+                    ensure_folder(profiles, &target.dir)?;
                     match resume_target(&target.profile, &id, target.dir, queue.as_deref().map_or(&[][..], |q| q)) {
                         Ok(t) => pick = Some(t),
                         Err(why) => note = Some(why),
@@ -1199,6 +1217,7 @@ fn pick_pane_target(
                         if let Some(file) = projects.get(&account).and_then(|g| g.get(group)).and_then(|g| g.sessions.get(session)) {
                             // Claude finds a session by the folder it started in.
                             let dir = sessions::started_folder(&file.file).map(|d| std::path::PathBuf::from(d.replace('/', std::path::MAIN_SEPARATOR_STR))).unwrap_or(folder);
+                            ensure_folder(profiles, &dir)?;
                             match resume_target(profile, &file.id, dir, queue.as_deref().map_or(&[][..], |q| q)) {
                                 Ok(t) => pick = Some(t),
                                 Err(why) => note = Some(why),
@@ -1730,10 +1749,11 @@ fn hand_off_pane(panes: &mut [Pane], focus: usize, profiles: &[Profile]) -> Resu
     let (copy, stripped) = (landed.target.clone(), landed.stripped);
     // Claude finds a session by the folder it started in.
     let place = old.meta.worktree.as_ref().map_or(&old.meta.project, |w| &w.path);
-    let dir = sessions::started_folder(&copy)
-        .map(|d| std::path::PathBuf::from(d.replace('/', std::path::MAIN_SEPARATOR_STR)))
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(|| place.clone());
+    let started = sessions::started_folder(&copy).map(|d| std::path::PathBuf::from(d.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    let dir = match started {
+        Some(d) if ensure_folder(profiles, &d)? => d,
+        _ => place.clone(),
+    };
     let (rows, cols) = old.parser.lock().map(|p| p.screen().size()).unwrap_or((24, 80));
     let mut new = match spawn_claude_pane(&to, &dir, &Start::Resume(landed.id.clone()), cols, rows) {
         Ok(pane) => pane,
@@ -2049,6 +2069,8 @@ fn prompt_dir(title: &str, cwd: &std::path::Path) -> Result<Option<std::path::Pa
     let mut folders = Folders::default();
     let mut error = String::new();
     const PREFIX: &str = "   Directory: ";
+    // The missing folder an Enter will create, once it has been asked for.
+    let mut creating: Option<std::path::PathBuf> = None;
     ui::show_cursor();
     let result = loop {
         folders.refresh(&edit.buf, cwd);
@@ -2058,9 +2080,20 @@ fn prompt_dir(title: &str, cwd: &std::path::Path) -> Result<Option<std::path::Pa
             format!("{PREFIX}{}", edit.buf),
         ];
         lines.extend(folders.lines());
-        lines.push(if error.is_empty() { ui::color::dim("   Enter confirm · Esc cancel") } else { ui::color::red(&format!("   {error}")) });
+        lines.push(if creating.is_some() {
+            ui::color::orange("   no such folder — Enter creates it · Esc goes back")
+        } else if error.is_empty() {
+            ui::color::dim("   Enter confirm · Esc cancel")
+        } else {
+            ui::color::red(&format!("   {error}"))
+        });
         ui::repaint_at(&lines, 3, edit.col(PREFIX.len()));
         let key = read_key()?;
+        if key.code == KeyCode::Esc && creating.take().is_some() {
+            continue;
+        }
+        // Any other key than Enter takes the question back.
+        let asked = creating.take();
         if folders.key(key.code, key.ctrl, key.alt, &mut edit) {
             error.clear();
             continue;
@@ -2070,7 +2103,17 @@ fn prompt_dir(title: &str, cwd: &std::path::Path) -> Result<Option<std::path::Pa
             KeyCode::Enter => {
                 let path = resolve_dir_input(&edit.buf, cwd);
                 if path.is_dir() { break Some(path); }
-                error = format!("not a directory: {}", edit.buf.trim());
+                error.clear();
+                if path.exists() {
+                    error = format!("not a directory: {}", edit.buf.trim());
+                } else if asked.as_ref() == Some(&path) {
+                    match std::fs::create_dir_all(&path) {
+                        Ok(()) => break Some(path),
+                        Err(e) => error = format!("cannot create it: {e}"),
+                    }
+                } else {
+                    creating = Some(path);
+                }
             }
             KeyCode::Left => edit.left(),
             KeyCode::Right => edit.right(),

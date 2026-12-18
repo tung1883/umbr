@@ -381,3 +381,52 @@ fn f6_switches_panes_while_one_is_full() {
     run.wait_for("READY alpha fresh", 10);
     run.wait_until_gone("READY beta fresh", 10);
 }
+
+#[test]
+fn a_typed_folder_that_does_not_exist_is_created_after_a_second_enter() {
+    let run = Run::start("mkdir", &["alpha", "beta"], &[]);
+    run.wait_for("READY alpha fresh", 20);
+    run.wait_for("READY beta fresh", 20);
+    let made = run.data.parent().unwrap().join("work").join("made").join("deeper");
+    // F7, to the folder column, down to "Choose path".
+    run.send(b"\x1b[18~");
+    run.wait_for("Add a pane", 10);
+    run.wait_until_gone("loading sessions", 10);
+    run.send(b"\x1b[C");
+    run.send(b"\x1b[B");
+    run.send(b"\r");
+    run.wait_for("Directory:", 10);
+    run.send(b"made\\deeper\r");
+    run.wait_for("Enter creates it", 10);
+    assert!(!made.exists());
+    run.send(b"\r");
+    run.wait_for("total 3", 20);
+    assert!(made.is_dir());
+}
+
+#[test]
+fn resuming_a_session_whose_folder_is_gone_offers_to_create_it() {
+    let run = Run::start("gone", &["alpha", "beta"], &[]);
+    run.wait_for("READY alpha fresh", 20);
+    run.wait_for("READY beta fresh", 20);
+    let gone = run.data.parent().unwrap().join("gone");
+    let kept = run.data.join("profiles").join("alpha").join("projects").join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    let turn = serde_json::json!({"type": "user", "cwd": gone, "message": {"role": "user", "content": "old prompt"}});
+    std::fs::write(kept.join("22222222-2222-2222-2222-222222222222.jsonl"), format!("{turn}\n")).unwrap();
+    // F7, to the folder column, down to that folder, right, down to the session.
+    run.send(b"\x1b[18~");
+    run.wait_for("Add a pane", 10);
+    run.wait_until_gone("loading sessions", 10);
+    run.send(b"\x1b[C");
+    run.send(b"\x1b[B");
+    run.wait_for("old prompt", 10);
+    run.send(b"\x1b[C");
+    run.send(b"\x1b[B");
+    run.send(b"\r");
+    run.wait_for("is gone. Create it?", 10);
+    assert!(!gone.exists());
+    run.send(b"\r");
+    run.wait_for("READY alpha resumed", 20);
+    assert!(gone.is_dir());
+}

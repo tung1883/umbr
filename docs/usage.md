@@ -280,6 +280,7 @@ Umbr saves the open panes: account, folder, worktree, layout and the Claude sess
 
 - `Ctrl+Q`, a closed window, a crash or a restart of the computer keep all panes. Umbr removes a pane that you close (`F8`) or that stops correctly (`/exit`). It keeps a pane that fails.
 - `F8`, `Ctrl+\ x` and `x` in the pane list ask before they close a pane. `y` or `Enter` closes it. Any other key keeps it.
+- A typed folder that does not exist is created when you press `Enter` a second time. A session whose folder was deleted asks to create it again. The new folder is empty.
 - Umbr records slow moments (key echo, the add-pane picker, saving) in `timing.log` in its data folder. The log holds times and account names, not what you type.
 - If the folder, worktree or account of a pane is missing, umbr does not restore the pane and tells you why.
 - Umbr saves only panes. It does not save sessions that you open with session wrapping off.
