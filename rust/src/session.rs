@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+#[derive(Clone)]
 pub struct SessionFile {
     #[allow(dead_code)]
     pub id: String,
@@ -162,16 +163,18 @@ pub struct SessionGroup {
 /// bounded tail slice (recap/last prompt) — those almost always live near
 /// the end of the file anyway, and a preview doesn't need perfect accuracy.
 pub fn session_preview(path: &std::path::Path) -> (String, String) {
+    // The cache first: it needs only the file's size and time, not the file
+    // opened, and opening one can be slow (an antivirus scans a transcript on
+    // first open, for up to half a second). Only Claude transcripts are cached,
+    // so a hit is never a Codex or Pi file.
+    if let Some(hit) = cached_preview(path) {
+        return hit;
+    }
     if let Some(h) = crate::agent_data::header(path) {
         return (String::new(), crate::agent_data::first_prompt(path, h.agent));
     }
     let sig = std::fs::metadata(path).ok().map(|m| (modified_ms(&m), m.len()));
     let key = path.to_string_lossy().to_string();
-    if let Some((ms, len)) = sig {
-        if let Some(hit) = previews().lock().ok().and_then(|c| c.map.get(&key).filter(|e| e.mtime_ms == ms && e.len == len).map(|e| (e.name.clone(), e.summary.clone()))) {
-            return hit;
-        }
-    }
     let (name, mut summary) = compute_preview(path);
     // Only the first few dozen characters are ever shown; don't keep (or write
     // to disk) a whole pasted prompt.
@@ -183,6 +186,15 @@ pub fn session_preview(path: &std::path::Path) -> (String, String) {
         c.dirty = true;
     }
     (name, summary)
+}
+
+/// `session_preview` if it is remembered for the file as it is now, without
+/// opening the file; `None` when it would have to be read.
+pub fn cached_preview(path: &std::path::Path) -> Option<(String, String)> {
+    let m = std::fs::metadata(path).ok()?;
+    let (ms, len) = (modified_ms(&m), m.len());
+    let cache = previews().lock().ok()?;
+    cache.map.get(path.to_string_lossy().as_ref()).filter(|e| e.mtime_ms == ms && e.len == len).map(|e| (e.name.clone(), e.summary.clone()))
 }
 
 fn modified_ms(m: &std::fs::Metadata) -> u64 {
@@ -607,7 +619,9 @@ mod bench {
         let line = |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{t}\"}}}}
 ");
         std::fs::write(&path, line("first prompt")).unwrap();
+        assert!(cached_preview(&path).is_none(), "not read yet");
         assert_eq!(session_preview(&path).1, "first prompt");
+        assert_eq!(cached_preview(&path).map(|p| p.1).as_deref(), Some("first prompt"));
         assert_eq!(session_preview(&path).1, "first prompt", "second call is served from the cache");
         // a resumed session changes size/mtime and must be read again
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();

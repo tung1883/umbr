@@ -940,8 +940,23 @@ fn pick_pane_target(
     let mut loading: HashSet<usize> = HashSet::new();
     let (send, arrived) = std::sync::mpsc::channel::<(usize, Vec<session::SessionGroup>)>();
     let mut incoming: Option<(usize, Vec<session::SessionGroup>)> = None;
-    // Session column titles, read only for rows that have been on screen.
+    // Session column titles, read only for rows that have been on screen. A
+    // remembered one is shown at once; the others are read beside the picker,
+    // as opening a transcript can be slow (an antivirus scans it on first
+    // open, and a column of them took seconds), and fill in when they arrive.
     let mut titles: std::collections::HashMap<std::path::PathBuf, String> = std::collections::HashMap::new();
+    let mut asked: HashSet<std::path::PathBuf> = HashSet::new();
+    let (want, wanted) = std::sync::mpsc::channel::<session::SessionFile>();
+    let (send_title, titled) = std::sync::mpsc::channel::<(std::path::PathBuf, String)>();
+    std::thread::spawn(move || {
+        // Ends once the picker is gone: its receiver is dropped, then its sender.
+        for file in wanted {
+            let (name, summary) = session::session_preview(&file.file);
+            if send_title.send((file.file.clone(), crate::session_label(&file, &name, &summary))).is_err() {
+                break;
+            }
+        }
+    });
     // Queue focus (Tab) and its highlighted pane.
     let mut focus_q = false;
     let mut qsel = 0usize;
@@ -969,6 +984,7 @@ fn pick_pane_target(
             }
             projects.insert(of, found);
         }
+        titles.extend(titled.try_iter());
         if !projects.contains_key(&account) && loading.insert(account) {
             let (send, name) = (send.clone(), profiles[account].name.clone());
             std::thread::spawn(move || {
@@ -1058,10 +1074,14 @@ fn pick_pane_target(
             };
             columns.push(pane_picker::column("Session", session_rows, cursor.session, active(Column::Session), width_of(2), height, |i, room| {
                 let Some(file) = i.checked_sub(1).and_then(|s| group?.sessions.get(s)) else { return "+ New session".to_string() };
-                let name = titles.entry(file.file.clone()).or_insert_with(|| {
-                    let (name, summary) = session::session_preview(&file.file);
-                    crate::session_label(file, &name, &summary)
-                });
+                if !titles.contains_key(&file.file) {
+                    if let Some((name, summary)) = session::cached_preview(&file.file) {
+                        titles.insert(file.file.clone(), crate::session_label(file, &name, &summary));
+                    } else if asked.insert(file.file.clone()) {
+                        let _ = want.send(file.clone());
+                    }
+                }
+                let name = titles.get(&file.file).map_or("…", String::as_str);
                 let age = session::relative_age(Some(file.modified));
                 pane_picker::clip(&format!("{age:<9} {name}"), room)
             }));
@@ -1109,11 +1129,19 @@ fn pick_pane_target(
         }
 
         let waiting = !loading.is_empty();
+        let titles_due = asked.iter().any(|p| !titles.contains_key(p));
         let key = crate::input::read_key_until(|| {
             if waiting && incoming.is_none() {
                 incoming = arrived.try_recv().ok();
             }
-            incoming.is_some()
+            let mut got_title = false;
+            if titles_due {
+                for (path, title) in titled.try_iter() {
+                    titles.insert(path, title);
+                    got_title = true;
+                }
+            }
+            incoming.is_some() || got_title
         })?;
         let Some(key) = key else { continue };
         let key = crate::input::gate_vim(key, &[]);
